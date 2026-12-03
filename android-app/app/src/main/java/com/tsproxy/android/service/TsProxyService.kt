@@ -82,7 +82,7 @@ class TsProxyService : Service() {
         // 把系统时区传给 Go 侧，修正日志时间戳走 UTC 的问题
         try {
             val tz = java.util.TimeZone.getDefault()
-            val offsetMin = tz.getOffset(System.currentTimeMillis()) / 60000
+            val offsetMin: Long = (tz.getOffset(System.currentTimeMillis()) / 60000).toLong()
             Tsproxy.setTimeZoneID(tz.id, offsetMin)
             TsProxyApp.appendLog("Timezone: ${tz.id} (UTC${if (offsetMin >= 0) "+" else ""}$offsetMin)")
         } catch (e: Exception) {
