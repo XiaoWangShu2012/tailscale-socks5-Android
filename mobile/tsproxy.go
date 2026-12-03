@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
+
 
 	tsp "github.com/0xKrito/tailscale-socks5-Android/tsproxy"
 	"tailscale.com/ipn"
@@ -111,7 +113,7 @@ func newLogBuffer(max int) *logBuffer { return &logBuffer{max: max} }
 
 func (lb *logBuffer) write(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
-	ts := time.Now().In(localTZ).Format("15:04:05.000")
+	ts := time.Now().In(currentTZ()).Format("15:04:05.000")
 	timestamped := fmt.Sprintf("[%s] %s", ts, msg)
 	lb.mu.Lock()
 	lb.msgs = append(lb.msgs, timestamped)
@@ -377,3 +379,46 @@ func SetLogCallback(fn func(string)) {
 	defer logBuf.mu.Unlock()
 	logBuf.fn = fn
 }
+
+// ---------- 时区修正（Android 没有 /etc/localtime，Go 会退回 UTC） ----------
+
+// tzMu 保护 localTZ，避免日志 goroutine 与 Java 调用并发读写。
+var tzMu sync.RWMutex
+
+// currentTZ 返回日志该使用的时区，永不返回 nil。
+func currentTZ() *time.Location {
+	tzMu.RLock()
+	loc := localTZ
+	tzMu.RUnlock()
+	if loc == nil {
+		return time.Local
+	}
+	return loc
+}
+
+func setLocalTZ(loc *time.Location, source string) {
+	if loc == nil {
+		return
+	}
+	tzMu.Lock()
+	localTZ = loc
+	tzMu.Unlock()
+	os.Setenv("TZ", loc.String())
+	log.Printf("[tz] using %q (source=%s)", loc.String(), source)
+}
+
+// SetTimeZoneID 由 Android 侧（TsProxyService）在启动代理时调用。
+// id 是 IANA 名称，如 "Asia/Shanghai"；offsetMinutes 是当前 UTC 偏移（分钟），
+// 当 id 不是合法 IANA 名称（例如某些 ROM 返回 "GMT+08:00"）时用它兜底。
+func SetTimeZoneID(id string, offsetMinutes int) {
+	if loc, err := time.LoadLocation(id); err == nil {
+		setLocalTZ(loc, "java:"+id)
+		return
+	}
+	name := id
+	if name == "" {
+		name = "Local"
+	}
+	setLocalTZ(time.FixedZone(name, offsetMinutes*60), "java-offset")
+}
+
