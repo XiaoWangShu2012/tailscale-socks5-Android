@@ -78,6 +78,18 @@ class TsProxyService : Service() {
 
         TsProxyApp.appendLog("startProxy: socks=$socks host=$hostname dir=$resolvedDir")
 
+        
+        // 把系统时区传给 Go 侧，修正日志时间戳走 UTC 的问题
+        try {
+            val tz = java.util.TimeZone.getDefault()
+            val offsetMin = tz.getOffset(System.currentTimeMillis()) / 60000
+            Tsproxy.setTimeZoneID(tz.id, offsetMin)
+            TsProxyApp.appendLog("Timezone: ${tz.id} (UTC${if (offsetMin >= 0) "+" else ""}$offsetMin)")
+        } catch (e: Exception) {
+            TsProxyApp.appendLog("Timezone set failed: ${e.message}")
+        }
+
+
         Thread({
             try {
                 val result = Tsproxy.start(socks, hostname, resolvedDir)
