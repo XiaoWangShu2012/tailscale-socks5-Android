@@ -12,7 +12,6 @@ import (
 	"time"
 	_ "time/tzdata"
 
-
 	tsp "github.com/0xKrito/tailscale-socks5-Android/tsproxy"
 	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
@@ -100,6 +99,10 @@ var (
 	loginURL string
 	logBuf   = newLogBuffer(300)
 	localTZ  *time.Location
+
+	// 自愈重启需要记住本次启动参数
+	lastHostname string
+	lastTsDir    string
 )
 
 type logBuffer struct {
@@ -171,6 +174,9 @@ func Start(socksAddr, hostname, tsnetDir string) string {
 
 	logBuf.write("Starting socks=%s host=%s dir=%s", socksAddr, hostname, tsnetDir)
 
+	// 记住参数，供 watchdog 自动重启使用
+	lastHostname, lastTsDir = hostname, tsnetDir
+
 	if err := os.MkdirAll(tsnetDir, 0755); err != nil {
 		return "ERROR: Cannot create dir: " + err.Error()
 	}
@@ -187,11 +193,19 @@ func Start(socksAddr, hostname, tsnetDir string) string {
 	logBuf.write("Env: TS_LOGS_DIR=%s TMPDIR=%s", logsDir, tmpDir)
 
 	logBuf.write("Testing net.Listen on %s...", socksAddr)
-	// Wait briefly for port to release if previous instance is still closing
-	time.Sleep(200 * time.Millisecond)
-	testListener, err := net.Listen("tcp", socksAddr)
+
+	// 旧实例可能还在释放端口：最多轮询等待 5 秒
+	var testListener net.Listener
+	var err error
+	for i := 0; i < 25; i++ {
+		testListener, err = net.Listen("tcp", socksAddr)
+		if err == nil {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 	if err != nil {
-		logBuf.write("net.Listen FAILED: %v", err)
+		logBuf.write("net.Listen FAILED after retry: %v", err)
 		return "ERROR: Cannot bind " + socksAddr + ": " + err.Error()
 	}
 	logBuf.write("net.Listen OK, closing test listener")
@@ -200,12 +214,14 @@ func Start(socksAddr, hostname, tsnetDir string) string {
 	srv := &tsnet.Server{
 		Hostname: hostname,
 		Dir:      tsnetDir,
+		Port:     41641, // 固定 UDP 监听端口，减少对端 NAT 映射反复失效
 		Logf: func(format string, args ...any) {
 			logBuf.write("[tsnet] "+format, args...)
 		},
 	}
 
 	go bootServer(srv, socksAddr)
+	startWatchdog(socksAddr)
 
 	return ""
 }
@@ -308,6 +324,8 @@ func GetLoginURL() string {
 }
 
 func Stop() {
+	stopWatchdog()
+
 	mu.Lock()
 
 	if !running && server == nil {
@@ -422,3 +440,103 @@ func SetTimeZoneID(id string, offsetMinutes int) {
 	setLocalTZ(time.FixedZone(name, offsetMinutes*60), "java-offset")
 }
 
+// ---------- 稳定性增强：连接自愈 ----------
+
+var (
+	wdMu     sync.Mutex
+	wdCancel chan struct{}
+)
+
+// startWatchdog 每 30 秒自检一次 SOCKS5 端口；连续 3 次连不上就自动重启隧道。
+// 平时不打印任何日志，只在自检失败/重启时输出。
+func startWatchdog(socksAddr string) {
+	wdMu.Lock()
+	if wdCancel != nil {
+		wdMu.Unlock()
+		return
+	}
+	cancel := make(chan struct{})
+	wdCancel = cancel
+	wdMu.Unlock()
+
+	go func() {
+		defer func() {
+			wdMu.Lock()
+			if wdCancel == cancel {
+				wdCancel = nil
+			}
+			wdMu.Unlock()
+		}()
+
+		failStreak := 0
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-cancel:
+				return
+			case <-ticker.C:
+			}
+
+			if !IsRunning() {
+				continue
+			}
+
+			conn, err := net.DialTimeout("tcp", socksAddr, 3*time.Second)
+			if err == nil {
+				conn.Close()
+				failStreak = 0
+				continue
+			}
+
+			failStreak++
+			logBuf.write("watchdog: SOCKS5 自检失败 (%d/3): %v", failStreak, err)
+			if failStreak < 3 {
+				continue
+			}
+
+			failStreak = 0
+			logBuf.write("watchdog: 连续自检失败，自动重启隧道…")
+			softRestart(socksAddr)
+		}
+	}()
+}
+
+func stopWatchdog() {
+	wdMu.Lock()
+	if wdCancel != nil {
+		close(wdCancel)
+		wdCancel = nil
+	}
+	wdMu.Unlock()
+}
+
+// softRestart 在 Go 内部完成一次「停 → 等端口释放 → 起」，供自愈使用。
+func softRestart(socksAddr string) {
+	mu.Lock()
+	srv := server
+	host, dir := lastHostname, lastTsDir
+	server, proxy, running, loginURL = nil, nil, false, ""
+	mu.Unlock()
+
+	if srv != nil {
+		srv.Close()
+	}
+	tsp.StopSocks5()
+
+	for i := 0; i < 25; i++ {
+		ln, err := net.Listen("tcp", socksAddr)
+		if err == nil {
+			ln.Close()
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	if msg := Start(socksAddr, host, dir); msg != "" {
+		logBuf.write("watchdog: 重启失败: %s", msg)
+	} else {
+		logBuf.write("watchdog: 已自动重启")
+	}
+}
