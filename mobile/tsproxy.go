@@ -543,7 +543,7 @@ func softRestart(socksAddr string) {
 	}
 }
 
-// ---------- 隧道保活探针（可配置，默认 120 秒，0 = 关闭） ----------
+// ---------- 隧道保活探针（可配置：间隔 + 自定义目标） ----------
 
 var (
 	kaMu       sync.Mutex
@@ -561,6 +561,16 @@ func keepaliveConfPath() string {
 		return ""
 	}
 	return filepath.Join(d, "keepalive.conf")
+}
+
+func keepaliveTargetsPath() string {
+	mu.Lock()
+	d := lastTsDir
+	mu.Unlock()
+	if d == "" {
+		return ""
+	}
+	return filepath.Join(d, "keepalive.targets")
 }
 
 func loadKeepaliveInterval() int {
@@ -591,7 +601,6 @@ func GetKeepaliveInterval() int {
 }
 
 // SetKeepaliveInterval 设置保活间隔（秒）；传 0 即关闭。
-// 配置会写入 tsnet 目录下的 keepalive.conf，重启 App 后依然生效。
 func SetKeepaliveInterval(seconds int) {
 	if seconds < 0 {
 		seconds = 0
@@ -611,6 +620,60 @@ func SetKeepaliveInterval(seconds int) {
 	} else {
 		logBuf.write("keepalive: 间隔设为 %d 秒", seconds)
 	}
+}
+
+// GetKeepaliveTargets 返回自定义探测目标；空字符串表示「全部在线设备」。
+func GetKeepaliveTargets() string {
+	p := keepaliveTargetsPath()
+	if p == "" {
+		return ""
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// SetKeepaliveTargets 保存自定义目标。支持逗号/分号/空格/换行分隔，
+// 可写 100.x.x.x 或 100.x.x.x:端口（不写端口默认用 1）。
+// 传空字符串表示恢复「打全部在线设备」。
+func SetKeepaliveTargets(s string) {
+	p := keepaliveTargetsPath()
+	if p == "" {
+		logBuf.write("keepalive: 数据目录未就绪，暂时无法保存目标")
+		return
+	}
+	s = strings.TrimSpace(s)
+	if err := os.WriteFile(p, []byte(s), 0644); err != nil {
+		logBuf.write("keepalive: 保存目标失败: %v", err)
+		return
+	}
+	if s == "" {
+		logBuf.write("keepalive: 探测目标 = 全部在线设备")
+	} else {
+		logBuf.write("keepalive: 探测目标 = %s", s)
+	}
+}
+
+// parseTargets 把用户输入的文本拆成 addr:port 列表。
+func parseTargets(s string) []string {
+	fields := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == ';' || r == '，' || r == '；' ||
+			r == ' ' || r == '\n' || r == '\r' || r == '\t'
+	})
+	var out []string
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(f); err != nil {
+			f = net.JoinHostPort(f, "1")
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 func startKeepalive() {
@@ -640,15 +703,15 @@ func startKeepalive() {
 				continue
 			}
 			last = time.Now()
-			probePeer()
+			probeRound()
 		}
 	}()
 }
 
-// probePeer 对 tailnet 里第一个在线对端做一次极小的 TCP 连接。
-// 只要拿到任何 TCP 层回应（包括 connection refused）就算通道正常——
-// 这一步的真正作用是刷新 NAT 映射和 WireGuard 会话，而不是检查某个业务端口。
-func probePeer() {
+// probeRound 按当前配置执行一轮探测：
+//   - 填了自定义目标 → 只打这些；
+//   - 留空 → 打 tailnet 里全部在线设备（最多 16 台）。
+func probeRound() {
 	mu.Lock()
 	srv := server
 	mu.Unlock()
@@ -656,36 +719,46 @@ func probePeer() {
 		return
 	}
 
-	lc, err := srv.LocalClient()
-	if err != nil {
-		return
-	}
-	st, err := lc.Status(context.Background())
-	if err != nil {
-		return
-	}
-
-	target := ""
-	for _, ps := range st.Peer {
-		if ps == nil || !ps.Online {
-			continue
+	var targets []string
+	if custom := GetKeepaliveTargets(); custom != "" {
+		targets = parseTargets(custom)
+	} else {
+		lc, err := srv.LocalClient()
+		if err != nil {
+			return
 		}
-		for _, ip := range ps.TailscaleIPs {
-			if ip.Is4() {
-				target = ip.String()
+		st, err := lc.Status(context.Background())
+		if err != nil {
+			return
+		}
+		for _, ps := range st.Peer {
+			if ps == nil || !ps.Online {
+				continue
+			}
+			for _, ip := range ps.TailscaleIPs {
+				if ip.Is4() {
+					targets = append(targets, net.JoinHostPort(ip.String(), "1"))
+					break
+				}
+			}
+			if len(targets) >= 16 {
 				break
 			}
 		}
-		if target != "" {
-			break
-		}
-	}
-	if target == "" {
-		return
 	}
 
-	// 端口 1 基本不会有服务，但内核一定会回 RST
-	addr := net.JoinHostPort(target, "1")
+	if len(targets) == 0 {
+		return
+	}
+	for _, t := range targets {
+		probeOne(srv, t)
+	}
+}
+
+// probeOne 对单个目标做一次极小的 TCP 连接。
+// 拿到任何 TCP 层回应（含 refused/reset）都算"通道通"；
+// 超时也算完成——因为包已经发出，刷新 NAT 和加密会话的目的已达成。
+func probeOne(srv *tsnet.Server, addr string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 
@@ -696,11 +769,13 @@ func probePeer() {
 		return
 	}
 	msg := err.Error()
-	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "reset by peer") {
+	if strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "reset by peer") ||
+		strings.Contains(msg, "deadline exceeded") {
 		kaResultOK()
 		return
 	}
-	kaResultFail(err)
+	kaResultFail(fmt.Errorf("%s: %w", addr, err))
 }
 
 func kaResultOK() {
@@ -718,8 +793,8 @@ func kaResultFail(err error) {
 	kaFail++
 	n := kaFail
 	kaMu.Unlock()
-	// 只在第 1 次和每 5 次打日志，避免刷屏
-	if n == 1 || n%5 == 0 {
+	if n == 1 || n%10 == 0 {
 		logBuf.write("keepalive: 探测失败 (%d 次): %v", n, err)
 	}
 }
+
