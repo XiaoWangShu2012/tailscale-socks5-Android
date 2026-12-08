@@ -679,6 +679,27 @@ fun KeepaliveSection() {
                 }
             }
 
+            Spacer(Modifier.height(12.dp))
+
+            var targets by remember { mutableStateOf(Tsproxy.getKeepaliveTargets()) }
+            OutlinedTextField(
+                value = targets,
+                onValueChange = { targets = it },
+                label = { Text("探测目标（留空 = 全部在线设备）") },
+                placeholder = { Text("100.103.20.123:1  或  100.103.20.123:7863") },
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = MaterialTheme.typography.bodySmall
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = { Tsproxy.setKeepaliveTargets(targets) },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Filled.Save, null)
+                Spacer(Modifier.width(4.dp))
+                Text("保存探测目标")
+            }
+
             Spacer(Modifier.height(8.dp))
             Text(
                 "探针只在本机与对端之间做一次极小的 TCP 连接，用来保持 NAT 映射和加密会话不过期；关掉后不再产生任何额外流量。",
