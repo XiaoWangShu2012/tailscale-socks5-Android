@@ -541,6 +541,7 @@ func softRestart(socksAddr string) {
 	} else {
 		logBuf.write("watchdog: 已自动重启")
 	}
+}
 
 // ---------- 隧道保活探针（可配置，默认 120 秒，0 = 关闭） ----------
 
