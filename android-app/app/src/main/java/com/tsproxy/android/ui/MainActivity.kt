@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import tsproxy.Tsproxy
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -148,8 +149,11 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
                 ConfigSection(ui, vm)
                 Spacer(Modifier.height(12.dp))
                 SettingsSection()
+                Spacer(Modifier.height(12.dp))
+                KeepaliveSection()
             }
         }
+
 
         Spacer(Modifier.height(12.dp))
 
@@ -613,5 +617,74 @@ fun StatusRow(label: String, value: String) {
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.Medium
         )
+    }
+}
+
+
+@Composable
+fun KeepaliveSection() {
+    // Go 的 int 在 Kotlin 里是 Long，所以这里要 toInt()/toLong()
+    var sec by remember { mutableStateOf(Tsproxy.getKeepaliveInterval().toInt()) }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        )
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "隧道保活探针",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        if (sec <= 0) "已关闭" else "每 ${sec} 秒探测一次对端",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (sec <= 0)
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        else
+                            MaterialTheme.colorScheme.primary
+                    )
+                }
+                Switch(
+                    checked = sec > 0,
+                    onCheckedChange = { on ->
+                        val v = if (on) 120 else 0
+                        Tsproxy.setKeepaliveInterval(v.toLong())
+                        sec = v
+                    }
+                )
+            }
+
+            if (sec > 0) {
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(60, 120, 180, 300).forEach { v ->
+                        FilterChip(
+                            selected = sec == v,
+                            onClick = {
+                                Tsproxy.setKeepaliveInterval(v.toLong())
+                                sec = v
+                            },
+                            label = { Text("${v}s") }
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "探针只在本机与对端之间做一次极小的 TCP 连接，用来保持 NAT 映射和加密会话不过期；关掉后不再产生任何额外流量。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
