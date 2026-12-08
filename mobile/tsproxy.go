@@ -223,6 +223,7 @@ func Start(socksAddr, hostname, tsnetDir string) string {
 
 	go bootServer(srv, socksAddr)
 	startWatchdog(socksAddr)
+	startKeepalive()
 
 	return ""
 }
@@ -539,5 +540,185 @@ func softRestart(socksAddr string) {
 		logBuf.write("watchdog: 重启失败: %s", msg)
 	} else {
 		logBuf.write("watchdog: 已自动重启")
+	}
+
+// ---------- 隧道保活探针（可配置，默认 120 秒，0 = 关闭） ----------
+
+var (
+	kaMu       sync.Mutex
+	kaInterval int
+	kaLoaded   bool
+	kaStarted  bool
+	kaFail     int
+)
+
+func keepaliveConfPath() string {
+	mu.Lock()
+	d := lastTsDir
+	mu.Unlock()
+	if d == "" {
+		return ""
+	}
+	return filepath.Join(d, "keepalive.conf")
+}
+
+func loadKeepaliveInterval() int {
+	p := keepaliveConfPath()
+	if p == "" {
+		return 120
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return 120
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || n < 0 {
+		return 120
+	}
+	return n
+}
+
+// GetKeepaliveInterval 返回当前保活间隔（秒）；0 表示关闭，默认 120。
+func GetKeepaliveInterval() int {
+	kaMu.Lock()
+	defer kaMu.Unlock()
+	if !kaLoaded {
+		kaInterval = loadKeepaliveInterval()
+		kaLoaded = true
+	}
+	return kaInterval
+}
+
+// SetKeepaliveInterval 设置保活间隔（秒）；传 0 即关闭。
+// 配置会写入 tsnet 目录下的 keepalive.conf，重启 App 后依然生效。
+func SetKeepaliveInterval(seconds int) {
+	if seconds < 0 {
+		seconds = 0
+	}
+	kaMu.Lock()
+	kaInterval = seconds
+	kaLoaded = true
+	kaMu.Unlock()
+
+	if p := keepaliveConfPath(); p != "" {
+		if err := os.WriteFile(p, []byte(strconv.Itoa(seconds)), 0644); err != nil {
+			logBuf.write("keepalive: 保存配置失败: %v", err)
+		}
+	}
+	if seconds == 0 {
+		logBuf.write("keepalive: 已关闭")
+	} else {
+		logBuf.write("keepalive: 间隔设为 %d 秒", seconds)
+	}
+}
+
+func startKeepalive() {
+	kaMu.Lock()
+	if kaStarted {
+		kaMu.Unlock()
+		return
+	}
+	kaStarted = true
+	kaMu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		last := time.Now()
+		for range ticker.C {
+			if !IsRunning() {
+				last = time.Now()
+				continue
+			}
+			iv := GetKeepaliveInterval()
+			if iv <= 0 {
+				last = time.Now()
+				continue
+			}
+			if time.Since(last) < time.Duration(iv)*time.Second {
+				continue
+			}
+			last = time.Now()
+			probePeer()
+		}
+	}()
+}
+
+// probePeer 对 tailnet 里第一个在线对端做一次极小的 TCP 连接。
+// 只要拿到任何 TCP 层回应（包括 connection refused）就算通道正常——
+// 这一步的真正作用是刷新 NAT 映射和 WireGuard 会话，而不是检查某个业务端口。
+func probePeer() {
+	mu.Lock()
+	srv := server
+	mu.Unlock()
+	if srv == nil {
+		return
+	}
+
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return
+	}
+	st, err := lc.Status(context.Background())
+	if err != nil {
+		return
+	}
+
+	target := ""
+	for _, ps := range st.Peer {
+		if ps == nil || !ps.Online {
+			continue
+		}
+		for _, ip := range ps.TailscaleIPs {
+			if ip.Is4() {
+				target = ip.String()
+				break
+			}
+		}
+		if target != "" {
+			break
+		}
+	}
+	if target == "" {
+		return
+	}
+
+	// 端口 1 基本不会有服务，但内核一定会回 RST
+	addr := net.JoinHostPort(target, "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	conn, err := srv.Dial(ctx, "tcp", addr)
+	if err == nil {
+		conn.Close()
+		kaResultOK()
+		return
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "reset by peer") {
+		kaResultOK()
+		return
+	}
+	kaResultFail(err)
+}
+
+func kaResultOK() {
+	kaMu.Lock()
+	recovered := kaFail > 0
+	kaFail = 0
+	kaMu.Unlock()
+	if recovered {
+		logBuf.write("keepalive: 通道已恢复")
+	}
+}
+
+func kaResultFail(err error) {
+	kaMu.Lock()
+	kaFail++
+	n := kaFail
+	kaMu.Unlock()
+	// 只在第 1 次和每 5 次打日志，避免刷屏
+	if n == 1 || n%5 == 0 {
+		logBuf.write("keepalive: 探测失败 (%d 次): %v", n, err)
 	}
 }
